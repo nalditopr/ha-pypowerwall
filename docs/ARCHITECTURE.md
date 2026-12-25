@@ -61,6 +61,11 @@ Declared once in `coordinator.ENDPOINTS` as `(key, path, required)`:
 - **Control secret validation**: `POST /control/mode` with an empty `value` makes the proxy check the
   token first and, on success, just return the current mode — nothing changes. Used by the config,
   options and reauth flows (`invalid_auth` / `control_unsupported`).
+- **Dropped keep-alive on POST**: the proxy (uvicorn) closes idle connections after 5 s, so a control
+  command can go out on a pooled connection it is closing → `Server disconnected`, and the proxy never
+  sees it. aiohttp retries that for idempotent methods only, so `send_command` resends once (after 1 s)
+  on `ServerDisconnectedError`, `ClientOSError` or a connection reset; connect failures, timeouts and
+  HTTP errors are not retried.
 - **DIN**: `1707000-21-K--TG…` = part number `--` serial; part-number prefix → gateway model.
 - **`battery_blocks` type**: `"BatteryExpansion"` for expansion packs, `""` for the leader on some
   firmwares.

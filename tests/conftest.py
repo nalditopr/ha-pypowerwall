@@ -66,6 +66,9 @@ class FakeProxy:
         self.get_log: list[str] = []
         self.last_query: dict[str, dict[str, str]] = {}  # path -> query params of last GET
         self.hang: set[str] = set()  # paths that never answer
+        self.drop_posts = 0  # hang up on the next N POSTs without answering
+        self.dropped_posts: list[str] = []
+        self.post_status: dict[str, int] = {}  # path -> http status for POSTs
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -92,7 +95,16 @@ class FakeProxy:
     async def _post(self, request: web.Request) -> web.StreamResponse:
         path = "/" + request.match_info["tail"]
         form = dict(await request.post())
+        if self.drop_posts:
+            # like the proxy closing an idle keep-alive connection just as the
+            # request arrives: the client gets "Server disconnected"
+            self.drop_posts -= 1
+            self.dropped_posts.append(path)
+            request.transport.close()
+            return web.Response(status=204)  # never delivered
         self.posts.append((path, form))
+        if path in self.post_status:
+            return web.Response(status=self.post_status[path], text="error")
         if self.control_secret is None:
             return web.Response(status=404, text="not found")
         if form.get("token") != self.control_secret:
