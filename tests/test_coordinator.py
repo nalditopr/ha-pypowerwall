@@ -128,3 +128,55 @@ async def test_send_command_without_secret_is_refused_locally(hass, proxy, make_
     coordinator = entry.runtime_data.coordinator
     assert not await coordinator.send_command("/control/reserve", 20)
     assert proxy.posts == []
+
+
+@pytest.fixture
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr("custom_components.pypowerwall.coordinator.COMMAND_RETRY_DELAY", 0)
+
+
+async def test_send_command_retries_once_after_dropped_connection(
+    hass, proxy, setup_entry, no_retry_delay
+):
+    """The proxy hanging up before answering (stale keep-alive) gets one resend."""
+    coordinator = setup_entry.runtime_data.coordinator
+    proxy.drop_posts = 1
+    assert await coordinator.send_command("/control/mode", "self_consumption")
+    assert proxy.dropped_posts == ["/control/mode"]
+    assert proxy.posts == [("/control/mode", {"value": "self_consumption", "token": "s3cret"})]
+
+
+async def test_send_command_gives_up_after_one_retry(hass, proxy, setup_entry, no_retry_delay):
+    coordinator = setup_entry.runtime_data.coordinator
+    proxy.drop_posts = 5
+    assert not await coordinator.send_command("/control/mode", "self_consumption")
+    assert proxy.dropped_posts == ["/control/mode", "/control/mode"]
+    assert proxy.posts == []
+
+
+async def test_send_command_http_error_is_not_retried(hass, proxy, setup_entry, no_retry_delay):
+    """The proxy answered, so it saw the command: never send it twice."""
+    coordinator = setup_entry.runtime_data.coordinator
+    proxy.post_status["/control/reserve"] = 500
+    assert not await coordinator.send_command("/control/reserve", 20)
+    assert proxy.posts == [("/control/reserve", {"value": "20", "token": "s3cret"})]
+
+
+async def test_send_command_connect_failure_is_not_retried(hass, proxy, setup_entry, caplog):
+    coordinator = setup_entry.runtime_data.coordinator
+    coordinator._base_url = "http://127.0.0.1:9"  # nothing listens here
+    assert not await coordinator.send_command("/control/mode", "backup")
+    assert "Connect call failed" in caplog.text or "Cannot connect" in caplog.text
+    assert "sending it once more" not in caplog.text
+
+
+async def test_select_option_survives_one_dropped_connection(
+    hass, proxy, setup_entry, no_retry_delay
+):
+    proxy.drop_posts = 1
+    await hass.services.async_call(
+        "select", "select_option",
+        {"entity_id": "select.pypowerwall_operation_mode", "option": "autonomous"}, blocking=True,
+    )
+    assert proxy.dropped_posts == ["/control/mode"]
+    assert proxy.posts[-1] == ("/control/mode", {"value": "autonomous", "token": "s3cret"})

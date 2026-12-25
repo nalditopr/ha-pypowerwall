@@ -27,6 +27,23 @@ _LOGGER = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=10)
 
+# A control POST that fails on a dropped keep-alive connection is sent once more.
+# HA's shared session reuses pooled connections and the proxy closes idle ones
+# (uvicorn: after 5 s), so a command can go out on a connection the proxy is
+# closing at that moment ("Server disconnected"). aiohttp retries that case
+# itself for GET and the other idempotent methods, but never for POST. In that
+# race the proxy never saw the request, and every /control/* command sets a value
+# rather than stepping one, so a resend is harmless even if it had.
+# As in aiohttp, connect failures, timeouts and HTTP errors are not retried.
+COMMAND_STALE_CONNECTION_ERRORS = (
+    aiohttp.ServerDisconnectedError,
+    aiohttp.ClientOSError,
+    ConnectionResetError,
+)
+# Seconds. Each poll leaves several pooled connections idle for the same time, so
+# they close together; the pause keeps the resend off another closing one.
+COMMAND_RETRY_DELAY = 1.0
+
 # (result key, path, required)
 # Required endpoints raise UpdateFailed on error; optional ones resolve to None.
 ENDPOINTS: tuple[tuple[str, str, bool], ...] = (
@@ -278,6 +295,9 @@ class PyPowerwallCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         Uses form data with value + token as expected by pypowerwall proxy:
           curl -X POST -d "value=VALUE&token=SECRET" http://host:port/control/...
+
+        Sent once more if the connection drops before the proxy answers
+        (see COMMAND_STALE_CONNECTION_ERRORS).
         """
         if not self._control_secret:
             _LOGGER.error("Control secret not configured - cannot send command")
@@ -285,19 +305,30 @@ class PyPowerwallCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         url = f"{self._base_url}{path}"
         form_data = {"value": str(value), "token": self._control_secret}
         _LOGGER.debug("POST %s value=%s", url, value)
-        try:
-            async with self._session.post(
-                url, data=form_data, timeout=REQUEST_TIMEOUT
-            ) as resp:
-                if resp.status in (401, 403):
-                    _LOGGER.error(
-                        "POST %s rejected (HTTP %s): check the control secret",
-                        url,
-                        resp.status,
-                    )
+        for attempt in (1, 2):
+            try:
+                async with self._session.post(
+                    url, data=form_data, timeout=REQUEST_TIMEOUT
+                ) as resp:
+                    if resp.status in (401, 403):
+                        _LOGGER.error(
+                            "POST %s rejected (HTTP %s): check the control secret",
+                            url,
+                            resp.status,
+                        )
+                        return False
+                    resp.raise_for_status()
+                    return True
+            except aiohttp.ClientConnectorError as err:
+                _LOGGER.error("POST %s failed: %s", url, err)
+                return False
+            except COMMAND_STALE_CONNECTION_ERRORS as err:
+                if attempt == 2:
+                    _LOGGER.error("POST %s failed again after a retry: %s", url, err)
                     return False
-                resp.raise_for_status()
-                return True
-        except (aiohttp.ClientError, TimeoutError) as err:
-            _LOGGER.error("POST %s failed: %s", url, err)
-            return False
+                _LOGGER.warning("POST %s failed (%s); sending it once more", url, err)
+                await asyncio.sleep(COMMAND_RETRY_DELAY)
+            except (aiohttp.ClientError, TimeoutError) as err:
+                _LOGGER.error("POST %s failed: %s", url, err)
+                return False
+        return False

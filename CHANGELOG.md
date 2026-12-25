@@ -3,6 +3,16 @@
 All notable changes to this integration are documented here.
 Versions follow the `version` field in `custom_components/pypowerwall/manifest.json`.
 
+## 0.4.3 — 2026-12-25
+
+### Fixed
+- Control commands (operation mode, backup reserve, grid charging, grid export, max backup and the
+  services) are sent once more when the connection drops before the proxy answers ("Server
+  disconnected"). HA's shared session reuses keep-alive connections, and the proxy can close an idle
+  one just as a command goes out. aiohttp already retries that for GET but never for POST, so a single
+  dropped connection failed the command, e.g. a scheduled mode change. Connect failures, timeouts and
+  HTTP errors still fail straight away.
+
 ## 0.4.2 — 2026-08-16
 
 ### Fixed
