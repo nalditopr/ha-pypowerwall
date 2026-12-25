@@ -1,2 +1,5 @@
 homeassistant==2026.8.2
 pytest-homeassistant-custom-component
+# home-assistant-bluetooth only asks for habluetooth>=4.0, and 10.x dropped
+# habluetooth.util.recover_adapter, which the plugin's fixtures for HA 2026.8 patch.
+habluetooth==6.26.5
